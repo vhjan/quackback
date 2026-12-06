@@ -36,6 +36,14 @@ import { captureCountryFromHeaders } from '@/lib/server/auth/country-capture'
 import { detectLocale } from '@/lib/server/auth/locale-capture'
 import { normalizeLocale } from '@/lib/shared/i18n'
 import { logger } from '@/lib/server/logger'
+import { realEmail } from '@/lib/shared/anonymous-email'
+import {
+  ensureLinkedOidcAccount,
+  findLinkedOidcUserId,
+  linkedOidcSubject,
+  mintLinkedPlaceholderEmail,
+  synthesizeName,
+} from '@/lib/server/widget/linked-oidc-identity'
 
 const log = logger.child({ component: 'widget-identify' })
 
@@ -212,7 +220,13 @@ export const Route = createFileRoute('/api/widget/identify')({
             : typeof claims.id === 'string'
               ? claims.id
               : undefined
-        const email = typeof claims.email === 'string' ? claims.email : undefined
+        const claimEmail = typeof claims.email === 'string' ? claims.email : undefined
+        // Fork: the OIDC subject to link to — the claim the portal provider's
+        // id mapping reads (default `sub`), never the legacy `id` fallback.
+        const linkedSub = await linkedOidcSubject(claims)
+        // Fork: with a linked subject the email claim is optional; a
+        // placeholder stands in (only used if this creates a new person).
+        const email = claimEmail ?? (linkedSub ? mintLinkedPlaceholderEmail() : undefined)
         if (!sub || !email) {
           return jsonError(
             'TOKEN_INVALID',
@@ -225,7 +239,7 @@ export const Route = createFileRoute('/api/widget/identify')({
         // count; any other value is treated as absent.
         const emailVerifiedClaim =
           typeof claims.email_verified === 'boolean' ? claims.email_verified : undefined
-        const emailUnverified = emailVerifiedClaim === false
+        const emailUnverified = emailVerifiedClaim === false || !claimEmail
 
         const identified: IdentifiedUser = {
           id: sub,
@@ -258,10 +272,22 @@ export const Route = createFileRoute('/api/widget/identify')({
         // change in the host app. Trusting it is safe: only the customer's
         // backend holds the widget secret that signed it.
         const externalId = identified.id
+        // Fork: the person's portal OIDC account for this `sub` wins.
+        const linkedUserId = linkedSub ? await findLinkedOidcUserId(linkedSub, externalId) : null
+        if (linkedUserId === 'conflict') {
+          log.warn({ external_id: externalId }, 'linked OIDC subject is owned by several users')
+          return jsonError(
+            'IDENTITY_CONFLICT',
+            'This identity is linked to more than one account',
+            409
+          )
+        }
         let userRecord = await db.query.user.findFirst({
-          where: eq(user.externalId, externalId),
+          where: linkedUserId ? eq(user.id, linkedUserId) : eq(user.externalId, externalId),
         })
-        if (userRecord) {
+        // Fork: a linked account outliving a Remove-from-portal is reused, as a
+        // portal sign-in would; the principal is reminted below.
+        if (userRecord && !linkedUserId) {
           const boundPrincipal = await db.query.principal.findFirst({
             where: eq(principal.userId, userRecord.id),
             columns: { id: true },
@@ -397,7 +423,9 @@ export const Route = createFileRoute('/api/widget/identify')({
             .insert(user)
             .values({
               id: generateId('user'),
-              name: identified.name || identified.email.split('@')[0],
+              name:
+                identified.name ||
+                (claimEmail ? identified.email.split('@')[0] : synthesizeName(claims, externalId)),
               // Persist lowercase so future LOWER(email) lookups stay
               // index-eligible and the "one email per account" invariant
               // holds across mixed-case identify calls.
@@ -428,6 +456,12 @@ export const Route = createFileRoute('/api/widget/identify')({
         })
 
         const principalId = principalRecord.id as PrincipalId
+
+        // Fork: let a later portal sign-in through the linked OIDC provider
+        // land on this same person. Never for teammates.
+        if (linkedSub && !isTeamMember(principalRecord.role)) {
+          await ensureLinkedOidcAccount(userId, linkedSub)
+        }
 
         // Segments claim — the customer can tag the identified user with one
         // or more segment slugs in the signed JWT. Unknown slugs are silently
@@ -529,7 +563,7 @@ export const Route = createFileRoute('/api/widget/identify')({
           user: {
             id: userRecord.id,
             name: userRecord.name,
-            email: userRecord.email,
+            email: realEmail(userRecord.email) ?? '',
             avatarUrl,
           },
           // The language the person chose in Preferences, which the widget

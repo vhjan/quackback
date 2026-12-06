@@ -10,6 +10,7 @@ const mockPrincipalFindFirst = vi.fn()
 const mockSessionFindFirst = vi.fn()
 const mockAccountFindFirst = vi.fn()
 const mockAccountFindMany = vi.fn()
+const mockProviderRows = vi.fn()
 const insertValues = vi.fn()
 const updateSet = vi.fn()
 const mockVerifyJWT = vi.fn()
@@ -47,6 +48,7 @@ vi.mock('@/lib/server/db', async (importOriginal) => {
       },
     }),
     execute: async () => undefined,
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => mockProviderRows() }) }) }),
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(mockDb),
   }
   return {
@@ -136,6 +138,7 @@ beforeEach(() => {
   mockSessionFindFirst.mockResolvedValue(null)
   mockAccountFindFirst.mockResolvedValue(null)
   mockAccountFindMany.mockResolvedValue([])
+  mockProviderRows.mockReturnValue([])
   process.env.WIDGET_LINKED_OIDC_PROVIDER = 'game'
 })
 
@@ -258,5 +261,59 @@ describe('POST /api/widget/identify — linked OIDC provider', () => {
     expect(updateSet).toHaveBeenCalledWith(expect.objectContaining({ externalId: 'player_7' }))
     const body = (await res.json()) as { user?: { id?: string } }
     expect(body.user?.id).toBe('user_removed')
+  })
+
+  it("links on the provider's mapped id claim, the same key a portal sign-in stores", async () => {
+    mockProviderRows.mockReturnValue([
+      { claimMapping: { profile: { claims: { id: 'character_id' } } } },
+    ])
+    mockVerifyJWT.mockReturnValue({ sub: 'player_8', character_id: 42, name: 'Eight' })
+    mockAccountFindMany.mockResolvedValue([{ userId: 'user_portal_8' }])
+    mockAccountFindFirst.mockResolvedValue({ userId: 'user_portal_8' })
+    mockUserFindFirst.mockResolvedValue({
+      id: 'user_portal_8',
+      email: 'sso-game-ghi@anon.quackback.io',
+      emailVerified: false,
+      externalId: null,
+      name: 'Eight',
+      image: null,
+      metadata: null,
+    })
+    mockPrincipalFindFirst.mockResolvedValue({ id: 'principal_8', role: 'user' })
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { user?: { id?: string } }
+    expect(body.user?.id).toBe('user_portal_8')
+    // The widget's own identity key stays the JWT `sub`.
+    expect(updateSet).toHaveBeenCalledWith(expect.objectContaining({ externalId: 'player_8' }))
+  })
+
+  it('writes the mapped id, not `sub`, when the widget sees the person first', async () => {
+    mockProviderRows.mockReturnValue([
+      { claimMapping: { profile: { claims: { id: 'character_id' } } } },
+    ])
+    mockVerifyJWT.mockReturnValue({ sub: 'player_9', character_id: 99 })
+    mockUserFindFirst.mockResolvedValue(null)
+    mockPrincipalFindFirst.mockResolvedValue(null)
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    expect(res.status).toBe(200)
+    expect(accountInsertValues()).toMatchObject({ providerId: 'game', accountId: '99' })
+  })
+
+  it('does not link a token missing the mapped id claim', async () => {
+    mockProviderRows.mockReturnValue([
+      { claimMapping: { profile: { claims: { id: 'character_id' } } } },
+    ])
+    mockVerifyJWT.mockReturnValue({ sub: 'player_10' })
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    // No linkable subject, so no email allowance either.
+    expect(res.status).toBe(400)
+    expect(mockAccountFindMany).not.toHaveBeenCalled()
   })
 })

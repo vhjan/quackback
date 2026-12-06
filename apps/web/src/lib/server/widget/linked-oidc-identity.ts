@@ -25,7 +25,13 @@
  */
 
 import type { UserId } from '@quackback/ids'
-import { db, account, user, and, eq, ne, sql } from '@/lib/server/db'
+import { db, account, identityProvider, user, and, eq, ne, sql } from '@/lib/server/db'
+import {
+  getClaimByPath,
+  identityMappingFor,
+  OIDC_PROFILE_DEFAULTS,
+} from '@/lib/shared/oidc-claim-mapping'
+import { asNonEmptyString } from '@/lib/shared/sso-claim-binder'
 import { mintPlaceholderEmail } from '@/lib/server/auth/placeholder-identity'
 import { EXTERNAL_ID_KEY } from '@/lib/server/domains/users/user.attributes'
 
@@ -35,6 +41,25 @@ export { synthesizeName } from '@/lib/server/auth/placeholder-identity'
 /** The OIDC registrationId widget identities are linked to, or null when off. */
 export function getLinkedOidcProvider(): string | null {
   return process.env.WIDGET_LINKED_OIDC_PROVIDER?.trim() || null
+}
+
+/**
+ * The OIDC subject a portal sign-in would store for this person, read from the
+ * ssoToken claims: the linked provider's mapped id claim (its claim mapping in
+ * the identity provider settings), else `sub`. Better Auth keys the account
+ * row on that mapped id, so the widget must read the same claim, coerced the
+ * same way. Null when linking is off or the token does not carry it.
+ */
+export async function linkedOidcSubject(claims: Record<string, unknown>): Promise<string | null> {
+  const providerId = getLinkedOidcProvider()
+  if (!providerId) return null
+  const [row] = await db
+    .select({ claimMapping: identityProvider.claimMapping })
+    .from(identityProvider)
+    .where(eq(identityProvider.registrationId, providerId))
+    .limit(1)
+  const idClaim = identityMappingFor(row?.claimMapping ?? null).idClaim ?? OIDC_PROFILE_DEFAULTS.id
+  return asNonEmptyString(getClaimByPath(claims, idClaim)) ?? null
 }
 
 /** A placeholder address for an ssoToken without an email claim. */
@@ -49,11 +74,14 @@ export function mintLinkedPlaceholderEmail(): string {
  * duplicates can exist; picking one of them would attach the widget to an
  * arbitrary person, so the caller fails closed instead.
  *
- * When found, the widget's `external_id` for `sub` is released from any other
+ * When found, the widget's `externalId` (its JWT subject) is released from any other
  * user (e.g. a duplicate the widget created before linking was enabled) so the
  * identify route can stamp it on this user without hitting the unique index.
  */
-export async function findLinkedOidcUserId(sub: string): Promise<UserId | null | 'conflict'> {
+export async function findLinkedOidcUserId(
+  sub: string,
+  externalId: string
+): Promise<UserId | null | 'conflict'> {
   const providerId = getLinkedOidcProvider()
   if (!providerId) return null
   const rows = await db.query.account.findMany({
@@ -71,7 +99,7 @@ export async function findLinkedOidcUserId(sub: string): Promise<UserId | null |
       metadata: sql`(coalesce(nullif(${user.metadata}, ''), '{}')::jsonb - ${EXTERNAL_ID_KEY}::text)::text`,
       updatedAt: new Date(),
     })
-    .where(and(eq(user.externalId, sub), ne(user.id, userId)))
+    .where(and(eq(user.externalId, externalId), ne(user.id, userId)))
   return userId as UserId
 }
 

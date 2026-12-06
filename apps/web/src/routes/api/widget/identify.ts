@@ -38,7 +38,7 @@ import { realEmail } from '@/lib/shared/anonymous-email'
 import {
   ensureLinkedOidcAccount,
   findLinkedOidcUserId,
-  getLinkedOidcProvider,
+  linkedOidcSubject,
   mintLinkedPlaceholderEmail,
   synthesizeName,
 } from '@/lib/server/widget/linked-oidc-identity'
@@ -216,10 +216,9 @@ export const Route = createFileRoute('/api/widget/identify')({
               ? claims.id
               : undefined
         const claimEmail = typeof claims.email === 'string' ? claims.email : undefined
-        // Fork: the OIDC subject to link to. Only a real `sub` claim counts —
-        // the legacy `id` fallback is a host-app id, not an OIDC subject.
-        const linkedSub =
-          getLinkedOidcProvider() && typeof claims.sub === 'string' ? claims.sub : null
+        // Fork: the OIDC subject to link to — the claim the portal provider's
+        // id mapping reads (default `sub`), never the legacy `id` fallback.
+        const linkedSub = await linkedOidcSubject(claims)
         // Fork: with a linked subject the email claim is optional; a
         // placeholder stands in (only used if this creates a new person).
         const email = claimEmail ?? (linkedSub ? mintLinkedPlaceholderEmail() : undefined)
@@ -269,7 +268,7 @@ export const Route = createFileRoute('/api/widget/identify')({
         // backend holds the widget secret that signed it.
         const externalId = identified.id
         // Fork: the person's portal OIDC account for this `sub` wins.
-        const linkedUserId = linkedSub ? await findLinkedOidcUserId(linkedSub) : null
+        const linkedUserId = linkedSub ? await findLinkedOidcUserId(linkedSub, externalId) : null
         if (linkedUserId === 'conflict') {
           log.warn({ external_id: externalId }, 'linked OIDC subject is owned by several users')
           return jsonError(

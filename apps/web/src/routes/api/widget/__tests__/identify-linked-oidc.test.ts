@@ -9,6 +9,7 @@ const mockUserFindFirst = vi.fn()
 const mockPrincipalFindFirst = vi.fn()
 const mockSessionFindFirst = vi.fn()
 const mockAccountFindFirst = vi.fn()
+const mockAccountFindMany = vi.fn()
 const insertValues = vi.fn()
 const updateSet = vi.fn()
 const mockVerifyJWT = vi.fn()
@@ -16,12 +17,13 @@ vi.mock('@tanstack/react-router', () => ({
   createFileRoute: vi.fn(() => (opts: unknown) => ({ options: opts })),
 }))
 
-vi.mock('@/lib/server/db', async (importOriginal) => ({
-  // Spread the real db module so tables/operators stay current; override only what this suite drives.
-  ...(await importOriginal<typeof import('@/lib/server/db')>()),
-  db: {
+vi.mock('@/lib/server/db', async (importOriginal) => {
+  const mockDb: Record<string, unknown> = {
     query: {
-      account: { findFirst: (...args: unknown[]) => mockAccountFindFirst(...args) },
+      account: {
+        findFirst: (...args: unknown[]) => mockAccountFindFirst(...args),
+        findMany: (...args: unknown[]) => mockAccountFindMany(...args),
+      },
       user: { findFirst: (...args: unknown[]) => mockUserFindFirst(...args) },
       session: { findFirst: (...args: unknown[]) => mockSessionFindFirst(...args) },
       principal: { findFirst: (...args: unknown[]) => mockPrincipalFindFirst(...args) },
@@ -44,14 +46,21 @@ vi.mock('@/lib/server/db', async (importOriginal) => ({
         return { where: async () => undefined }
       },
     }),
-  },
-  eq: vi.fn(),
-  and: vi.fn(),
-  gt: vi.fn(),
-  ne: vi.fn(),
-  isNull: vi.fn(),
-  sql: vi.fn((parts: TemplateStringsArray) => parts.raw[0]),
-}))
+    execute: async () => undefined,
+    transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(mockDb),
+  }
+  return {
+    // Spread the real db module so tables/operators stay current; override only what this suite drives.
+    ...(await importOriginal<typeof import('@/lib/server/db')>()),
+    db: mockDb,
+    eq: vi.fn(),
+    and: vi.fn(),
+    gt: vi.fn(),
+    ne: vi.fn(),
+    isNull: vi.fn(),
+    sql: vi.fn((parts: TemplateStringsArray) => parts.raw[0]),
+  }
+})
 
 vi.mock('@/lib/server/domains/settings/settings.widget', () => ({
   getWidgetConfig: vi.fn(async () => ({ enabled: true, identifyVerification: false })),
@@ -126,6 +135,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockSessionFindFirst.mockResolvedValue(null)
   mockAccountFindFirst.mockResolvedValue(null)
+  mockAccountFindMany.mockResolvedValue([])
   process.env.WIDGET_LINKED_OIDC_PROVIDER = 'game'
 })
 
@@ -154,6 +164,7 @@ describe('POST /api/widget/identify — linked OIDC provider', () => {
 
   it('resolves to the person who already signed in on the portal with that subject', async () => {
     mockVerifyJWT.mockReturnValue({ sub: 'player_2', name: 'Player Two' })
+    mockAccountFindMany.mockResolvedValue([{ userId: 'user_portal' }])
     mockAccountFindFirst.mockResolvedValue({ userId: 'user_portal' })
     mockUserFindFirst.mockResolvedValue({
       id: 'user_portal',
@@ -188,6 +199,64 @@ describe('POST /api/widget/identify — linked OIDC provider', () => {
     const res = await postIdentify({ ssoToken: 'jwt' })
 
     expect(res.status).toBe(400)
-    expect(mockAccountFindFirst).not.toHaveBeenCalled()
+    expect(mockAccountFindMany).not.toHaveBeenCalled()
+  })
+
+  it('refuses when the subject is linked to more than one person', async () => {
+    mockVerifyJWT.mockReturnValue({ sub: 'player_4' })
+    mockAccountFindMany.mockResolvedValue([{ userId: 'user_a' }, { userId: 'user_b' }])
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { error?: { code?: string } }
+    expect(body.error?.code).toBe('IDENTITY_CONFLICT')
+    expect(userInsertValues()).toBeUndefined()
+    expect(accountInsertValues()).toBeUndefined()
+  })
+
+  it('never links the legacy `id` claim to the OIDC subject', async () => {
+    mockVerifyJWT.mockReturnValue({ id: 'host_5', email: 'five@acme.com', name: 'Five' })
+    mockUserFindFirst.mockResolvedValue(null)
+    mockPrincipalFindFirst.mockResolvedValue(null)
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    expect(res.status).toBe(200)
+    expect(mockAccountFindMany).not.toHaveBeenCalled()
+    expect(accountInsertValues()).toBeUndefined()
+  })
+
+  it('still requires an email for a legacy `id`-only token', async () => {
+    mockVerifyJWT.mockReturnValue({ id: 'host_6' })
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    expect(res.status).toBe(400)
+  })
+
+  it('reuses a linked person removed from the portal instead of splitting them', async () => {
+    mockVerifyJWT.mockReturnValue({ sub: 'player_7', name: 'Player Seven' })
+    mockAccountFindMany.mockResolvedValue([{ userId: 'user_removed' }])
+    mockAccountFindFirst.mockResolvedValue({ userId: 'user_removed' })
+    mockUserFindFirst.mockResolvedValue({
+      id: 'user_removed',
+      email: 'sso-game-def@anon.quackback.io',
+      emailVerified: false,
+      externalId: null,
+      name: 'Player Seven',
+      image: null,
+      metadata: null,
+    })
+    // Remove-from-portal deleted the principal; the account row remains.
+    mockPrincipalFindFirst.mockResolvedValue(null)
+
+    const res = await postIdentify({ ssoToken: 'jwt' })
+
+    expect(res.status).toBe(200)
+    expect(userInsertValues()).toBeUndefined()
+    expect(updateSet).toHaveBeenCalledWith(expect.objectContaining({ externalId: 'player_7' }))
+    const body = (await res.json()) as { user?: { id?: string } }
+    expect(body.user?.id).toBe('user_removed')
   })
 })

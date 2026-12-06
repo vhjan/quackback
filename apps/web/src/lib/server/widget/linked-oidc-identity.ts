@@ -43,20 +43,27 @@ export function mintLinkedPlaceholderEmail(): string {
 }
 
 /**
- * The user who owns the linked provider's account for `sub`, or null.
+ * The user who owns the linked provider's account for `sub`, null when there
+ * is none, or `'conflict'` when the account rows for `sub` name more than one
+ * user. The (provider_id, account_id) index is deliberately not unique, so
+ * duplicates can exist; picking one of them would attach the widget to an
+ * arbitrary person, so the caller fails closed instead.
  *
  * When found, the widget's `external_id` for `sub` is released from any other
  * user (e.g. a duplicate the widget created before linking was enabled) so the
  * identify route can stamp it on this user without hitting the unique index.
  */
-export async function findLinkedOidcUserId(sub: string): Promise<UserId | null> {
+export async function findLinkedOidcUserId(sub: string): Promise<UserId | null | 'conflict'> {
   const providerId = getLinkedOidcProvider()
   if (!providerId) return null
-  const row = await db.query.account.findFirst({
+  const rows = await db.query.account.findMany({
     where: and(eq(account.providerId, providerId), eq(account.accountId, sub)),
     columns: { userId: true },
   })
-  if (!row) return null
+  const owners = new Set(rows.map((row) => row.userId))
+  if (owners.size === 0) return null
+  if (owners.size > 1) return 'conflict'
+  const [userId] = owners
   await db
     .update(user)
     .set({
@@ -64,29 +71,38 @@ export async function findLinkedOidcUserId(sub: string): Promise<UserId | null> 
       metadata: sql`(coalesce(nullif(${user.metadata}, ''), '{}')::jsonb - ${EXTERNAL_ID_KEY}::text)::text`,
       updatedAt: new Date(),
     })
-    .where(and(eq(user.externalId, sub), ne(user.id, row.userId)))
-  return row.userId as UserId
+    .where(and(eq(user.externalId, sub), ne(user.id, userId)))
+  return userId as UserId
 }
 
 /**
  * Make sure `userId` owns the linked provider's account for `sub`, so a later
  * portal sign-in through that provider resolves to this user. Never moves an
  * account row that already belongs to someone else.
+ *
+ * The check and the insert run under a transaction-scoped advisory lock on
+ * (provider, sub): the index is not unique, so without it two concurrent first
+ * identifies could both see no row and both insert one.
  */
 export async function ensureLinkedOidcAccount(userId: UserId, sub: string): Promise<void> {
   const providerId = getLinkedOidcProvider()
   if (!providerId) return
-  const existing = await db.query.account.findFirst({
-    where: and(eq(account.providerId, providerId), eq(account.accountId, sub)),
-    columns: { userId: true },
-  })
-  if (existing) return
-  const now = new Date()
-  await db.insert(account).values({
-    accountId: sub,
-    providerId,
-    userId,
-    createdAt: now,
-    updatedAt: now,
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`widget-linked-oidc:${providerId}:${sub}`}))`
+    )
+    const existing = await tx.query.account.findFirst({
+      where: and(eq(account.providerId, providerId), eq(account.accountId, sub)),
+      columns: { userId: true },
+    })
+    if (existing) return
+    const now = new Date()
+    await tx.insert(account).values({
+      accountId: sub,
+      providerId,
+      userId,
+      createdAt: now,
+      updatedAt: now,
+    })
   })
 }

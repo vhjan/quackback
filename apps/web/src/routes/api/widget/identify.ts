@@ -216,10 +216,13 @@ export const Route = createFileRoute('/api/widget/identify')({
               ? claims.id
               : undefined
         const claimEmail = typeof claims.email === 'string' ? claims.email : undefined
-        // Fork: with a linked OIDC provider the email claim is optional; a
+        // Fork: the OIDC subject to link to. Only a real `sub` claim counts —
+        // the legacy `id` fallback is a host-app id, not an OIDC subject.
+        const linkedSub =
+          getLinkedOidcProvider() && typeof claims.sub === 'string' ? claims.sub : null
+        // Fork: with a linked subject the email claim is optional; a
         // placeholder stands in (only used if this creates a new person).
-        const email =
-          claimEmail ?? (getLinkedOidcProvider() ? mintLinkedPlaceholderEmail() : undefined)
+        const email = claimEmail ?? (linkedSub ? mintLinkedPlaceholderEmail() : undefined)
         if (!sub || !email) {
           return jsonError(
             'TOKEN_INVALID',
@@ -266,11 +269,21 @@ export const Route = createFileRoute('/api/widget/identify')({
         // backend holds the widget secret that signed it.
         const externalId = identified.id
         // Fork: the person's portal OIDC account for this `sub` wins.
-        const linkedUserId = await findLinkedOidcUserId(externalId)
+        const linkedUserId = linkedSub ? await findLinkedOidcUserId(linkedSub) : null
+        if (linkedUserId === 'conflict') {
+          log.warn({ external_id: externalId }, 'linked OIDC subject is owned by several users')
+          return jsonError(
+            'IDENTITY_CONFLICT',
+            'This identity is linked to more than one account',
+            409
+          )
+        }
         let userRecord = await db.query.user.findFirst({
           where: linkedUserId ? eq(user.id, linkedUserId) : eq(user.externalId, externalId),
         })
-        if (userRecord) {
+        // Fork: a linked account outliving a Remove-from-portal is reused, as a
+        // portal sign-in would; the principal is reminted below.
+        if (userRecord && !linkedUserId) {
           const boundPrincipal = await db.query.principal.findFirst({
             where: eq(principal.userId, userRecord.id),
             columns: { id: true },
@@ -435,8 +448,8 @@ export const Route = createFileRoute('/api/widget/identify')({
 
         // Fork: let a later portal sign-in through the linked OIDC provider
         // land on this same person. Never for teammates.
-        if (!isTeamMember(principalRecord.role)) {
-          await ensureLinkedOidcAccount(userId, externalId)
+        if (linkedSub && !isTeamMember(principalRecord.role)) {
+          await ensureLinkedOidcAccount(userId, linkedSub)
         }
 
         // Segments claim — the customer can tag the identified user with one

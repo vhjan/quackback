@@ -1,0 +1,22 @@
+# ============================================================================
+# Quackback — build the app from this checkout instead of pulling upstream's
+# ============================================================================
+# Layered on top of docker-compose.prod.yml: only the `app` service changes,
+# from the published ghcr.io image to one built from this repository (with
+# the fork's changes). Postgres, object storage and the browser service, and
+# their data volumes, are untouched.
+#
+# Always pass both files, in this order:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.custom.yml up -d --build app
+#
+# `pull_policy: build` makes a stray `docker compose pull` or `up` build this
+# image rather than try to pull `quackback-custom` from a registry.
+# ============================================================================
+
+services:
+  app:
+    image: quackback-custom:latest
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile

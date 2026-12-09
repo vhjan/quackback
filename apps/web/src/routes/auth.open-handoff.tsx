@@ -2,6 +2,7 @@ import { createFileRoute, Link } from '@tanstack/react-router'
 import { createServerOnlyFn } from '@tanstack/react-start'
 import { getRequestHeaders, setResponseHeader } from '@tanstack/react-start/server'
 import { z } from 'zod'
+import { locationReplaceScript } from '@/lib/shared/safe-inline-content'
 import type { OriginTransferResult } from '@/lib/server/functions/origin-transfer'
 
 const searchSchema = z.object({
@@ -32,6 +33,11 @@ const consumeOpenHandoffOnRequest = createServerOnlyFn(
 
 export const Route = createFileRoute('/auth/open-handoff')({
   validateSearch: searchSchema.parse,
+  // The token is spent by the request that renders this page, and the
+  // consume is server-only. The router can still reload the match in the
+  // browser after hydration (it rewrites a returnTo with a space or
+  // parentheses into its own encoding), which would crash the page.
+  shouldReload: false,
   loader: async ({ location }) => {
     const search = location.search as z.infer<typeof searchSchema>
     return consumeOpenHandoffOnRequest(search)
@@ -50,9 +56,7 @@ function HandoffContinue({ to }: { to: string }) {
     <main className="flex min-h-screen items-center justify-center bg-background px-4">
       <meta httpEquiv="refresh" content={`0;url=${encodeURI(to)}`} />
       <p className="text-sm text-muted-foreground">Opening your workspace…</p>
-      <script
-        dangerouslySetInnerHTML={{ __html: `window.location.replace(${JSON.stringify(to)})` }}
-      />
+      <script dangerouslySetInnerHTML={{ __html: locationReplaceScript(to) }} />
     </main>
   )
 }

@@ -71,6 +71,7 @@ const hoisted = vi.hoisted(() => {
     recordArticleFeedback: vi.fn(),
     countPublicArticleView: vi.fn(),
     listPublicArticles: vi.fn(),
+    localizeArticles: vi.fn(),
     resolveHelpPublicReader: vi.fn(),
     resolveHelpPublicViewer: vi.fn(),
     serializeCategory: vi.fn((c: unknown) => c),
@@ -155,6 +156,7 @@ vi.mock('@/lib/server/domains/help-center/help-center-locale.query', () => ({
   listPublicCategoriesWithFallback: hoisted.run.listPublicCategoriesWithFallback,
   listPublicArticlesForCategoryWithFallback: hoisted.run.listPublicArticlesForCategoryWithFallback,
   getPublicArticleByIdForLocale: vi.fn(),
+  localizeArticles: hoisted.run.localizeArticles,
   getPublicArticleBySlugForLocale: hoisted.run.getPublicArticleBySlugForLocale,
 }))
 vi.mock('@/lib/server/domains/help-center/help-center.article.query', () => ({
@@ -256,6 +258,7 @@ beforeEach(() => {
     if (typeof fn.mockResolvedValue === 'function') fn.mockResolvedValue({ ok: true })
   }
   hoisted.run.listPublicArticles.mockResolvedValue({ items: [], nextCursor: null, hasMore: false })
+  hoisted.run.localizeArticles.mockImplementation(async (items: unknown[]) => items)
   hoisted.run.listPublicCategoriesWithFallback.mockResolvedValue([{ id: 'cat_1' }])
   hoisted.run.listPublicArticlesForCategoryWithFallback.mockResolvedValue([{ id: 'art_1' }])
   hoisted.run.getHelpCenterConfig.mockResolvedValue({
@@ -528,6 +531,24 @@ describe('widget help reads pick a language the help center has', () => {
     expect(hoisted.run.listPublicCategoriesWithFallback).toHaveBeenCalledWith('fr', READER)
   })
 
+  it("lists the Home popular articles in the visitor's language when it is enabled", async () => {
+    hoisted.run.listPublicArticles.mockResolvedValue({
+      items: [{ id: 'art_1', title: 'Invoices' }],
+      nextCursor: null,
+      hasMore: false,
+    })
+    hoisted.run.localizeArticles.mockResolvedValue([{ id: 'art_1', title: 'Factures' }])
+
+    const res = await widgetListPublicArticlesFn({ data: { limit: 4, locale: 'fr-CA' } })
+
+    expect(hoisted.run.listPublicArticles).toHaveBeenCalledWith({ limit: 4 }, READER)
+    expect(hoisted.run.localizeArticles).toHaveBeenCalledWith(
+      [{ id: 'art_1', title: 'Invoices' }],
+      'fr'
+    )
+    expect(res.items).toEqual([{ id: 'art_1', title: 'Factures' }])
+  })
+
   it('lists collections in another regional form of the visitor language when only that one is enabled', async () => {
     hoisted.run.getHelpCenterConfig.mockResolvedValue({
       locales: { default: 'en', additional: ['pt-br'], chrome: {} },
@@ -589,5 +610,35 @@ describe('widget help reads pick a language the help center has', () => {
       READER
     )
     expect(article?.resolvedLocale).toBe('en')
+  })
+})
+
+describe('widget composer files', () => {
+  it('a new post and a comment hand their files, with the widget identity, to the shared helpers', async () => {
+    const attachments = [{ fileId: 'file_1' }]
+
+    await widgetCreatePublicPostFn({ data: { boardId: 'board_1', title: 'Idea', attachments } })
+    await widgetCreateCommentFn({ data: { postId: 'post_1', content: 'Hi', attachments } })
+
+    expect(hoisted.run.createPublicPost).toHaveBeenCalledWith(
+      WIDGET_CTX,
+      expect.objectContaining({ attachments })
+    )
+    expect(hoisted.run.createComment).toHaveBeenCalledWith(
+      WIDGET_CTX,
+      expect.objectContaining({ attachments })
+    )
+    expectWidgetAuthOnly()
+  })
+
+  it('passes an attachment refusal back to the widget as the value it is', async () => {
+    const refusal = { ok: false, code: 'ATTACHMENTS_SIGN_IN', message: 'Sign in to attach files.' }
+    hoisted.run.createComment.mockResolvedValueOnce(refusal)
+
+    await expect(
+      widgetCreateCommentFn({
+        data: { postId: 'post_1', content: 'Hi', attachments: [{ fileId: 'file_1' }] },
+      })
+    ).resolves.toEqual(refusal)
   })
 })

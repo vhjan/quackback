@@ -18,6 +18,7 @@ import type {
 import type {
   ConversationUnresponsivePayload,
   EventActor,
+  EventAttachment,
   EventConversationData,
   EventConversationRef,
   EventData,
@@ -80,6 +81,7 @@ export interface PostCreatedInput {
   authorEmail?: string
   authorName?: string
   voteCount: number
+  attachments?: EventAttachment[]
 }
 
 export interface PostStatusChangedInput {
@@ -95,6 +97,7 @@ export interface CommentCreatedInput {
   authorEmail?: string
   authorName?: string
   isPrivate?: boolean
+  attachments?: EventAttachment[]
 }
 
 export interface CommentPostInput {
@@ -302,7 +305,7 @@ export async function dispatchPostOwnerAssigned(
 
 export async function dispatchPostUpdated(
   actor: EventActor,
-  post: EventPostRef,
+  post: EventPostRef & { attachments?: EventAttachment[] },
   changedFields: string[]
 ): Promise<void> {
   await dispatchEvent({
@@ -355,23 +358,18 @@ export async function dispatchPostUnmerged(
   })
 }
 
-export interface CommentUpdatedInput {
-  id: PostCommentId
-  content: string
-  authorEmail?: string
-  authorName?: string
-  isPrivate?: boolean
-}
+export type CommentUpdatedInput = CommentCreatedInput
 
 export async function dispatchCommentUpdated(
   actor: EventActor,
   comment: CommentUpdatedInput,
-  post: CommentPostInput
+  post: CommentPostInput,
+  changedFields: string[]
 ): Promise<void> {
   await dispatchEvent({
     ...eventEnvelope(actor),
     type: 'comment.updated',
-    data: { comment, post },
+    data: { comment, post, changedFields },
   })
 }
 
@@ -543,7 +541,10 @@ export async function dispatchConversationCsatChanged(
 }
 
 export interface ConversationNoteMentionedInput {
-  conversationId: string
+  /** The note's conversation; absent for a note on a ticket's own thread. */
+  conversationId?: string
+  /** The note's ticket, for a note on a ticket's own thread. */
+  ticketId?: string
   conversationMessageId: string
   mentionedPrincipalIds: string[]
   authorName: string
@@ -558,7 +559,7 @@ export async function dispatchConversationNoteMentioned(
     ...eventEnvelope(actor),
     type: 'conversation.note_mentioned',
     data: {
-      conversationId: input.conversationId,
+      ...(input.ticketId ? { ticketId: input.ticketId } : { conversationId: input.conversationId }),
       conversationMessageId: input.conversationMessageId,
       mentionedPrincipalIds: input.mentionedPrincipalIds,
       authorName: input.authorName,

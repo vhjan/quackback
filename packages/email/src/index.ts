@@ -66,6 +66,7 @@ import {
   type StatusChangeComment,
 } from './templates/status-change'
 import { NewCommentEmail, NEW_COMMENT_MESSAGES } from './templates/new-comment'
+import type { EmailFileLink } from './templates/file-links'
 import { ConversationMessageEmail } from './templates/conversation-message'
 import { ConversationReplyEmail } from './templates/conversation-reply'
 import {
@@ -1583,6 +1584,8 @@ interface SendNewCommentParams {
   logoUrl?: string
   /** The reader wrote the post. Absent or false: they follow it, and are not told "your feedback". */
   isPostAuthor?: boolean
+  /** The comment's files, by their stable links (never a storage link). */
+  attachments?: readonly EmailFileLink[]
   /** Send from the workspace's address for this kind of email, once verified.
    *  Absent = the platform default (EMAIL_FROM). */
   from?: SendingIdentity
@@ -1605,6 +1608,7 @@ export async function sendNewCommentEmail(params: SendNewCommentParams): Promise
     preferencesUrl,
     logoUrl,
     isPostAuthor = false,
+    attachments,
     from,
     fromDisplayName,
     i18n = ENGLISH_EMAIL,
@@ -1625,6 +1629,7 @@ export async function sendNewCommentEmail(params: SendNewCommentParams): Promise
       preferencesUrl,
       logoUrl,
       isPostAuthor,
+      attachments,
     }),
     extraHeaders: listUnsubscribeHeaders(unsubscribeUrl),
     from,
@@ -1675,7 +1680,10 @@ interface SendConversationMessageEmailParams {
    * agent correspondence; messenger keeps the notification card.
    */
   channel?: string
-  /** Stored `conversations.subject`; when set, visitor-facing mail uses `Re:`. */
+  /**
+   * Stored `conversations.subject`; when set, replies to a visitor use `Re:` and the
+   * first message of an agent-started conversation uses it as is.
+   */
   conversationSubject?: string | null
   /** Team-alert copy: first visitor message vs a follow-up. */
   isFirstMessage?: boolean
@@ -1748,10 +1756,11 @@ export async function sendConversationMessageEmail(
         bodyHtml,
         messagePreview,
         agentName: senderName,
-        // A team-voiced signature that already is the workspace name says it once.
-        teamName: senderIsTeam && senderName === workspaceName ? undefined : workspaceName,
+        // The template says the workspace name once when the signature already is it.
+        teamName: workspaceName,
         viewUrl: ctaUrl,
         quotedPrevious,
+        logoUrl,
         i18n,
       })
     : ConversationMessageEmail({
@@ -1859,7 +1868,6 @@ export async function sendConversationAutoAckEmail(params: {
       bodyHtml: `<p>${escapeHtml(ack)}</p>`,
       messagePreview: ack,
       agentName: params.workspaceName,
-      teamName: params.workspaceName,
     }),
     replyTo: params.replyTo,
     from: params.from,
@@ -1898,7 +1906,8 @@ export interface SendTicketEventEmailParams {
   /** Reply author display name (kind 'reply'). */
   authorName?: string
   /** Stage labels (kind 'status_resolved'). */
-  statusChange?: { previousLabel: string | null; newLabel: string }
+  /** `newLabel` null is a close that has no public stage; the email words it. */
+  statusChange?: { previousLabel: string | null; newLabel: string | null }
   /** B22: kind 'status_resolved' — a null-publicStage close ("Won't do",
    *  "Duplicate") renders generic "was closed" copy instead of "was resolved",
    *  so the internal status name never reaches the customer. */
@@ -1958,6 +1967,7 @@ const TICKET_MESSAGES = defineEmailMessages({
     defaultMessage: '{name} replied to {ticket} "{title}":',
   },
   theTeam: { id: 'email.ticket.theTeam', defaultMessage: 'The team' },
+  closedLabel: { id: 'portal.tickets.stage.closed', defaultMessage: 'Closed' },
   closedSubject: {
     id: 'email.ticket.closedSubject',
     defaultMessage: 'Your ticket {ticket} was closed',
@@ -2053,6 +2063,38 @@ const TICKET_MESSAGES = defineEmailMessages({
     defaultMessage: 'The conversation with {title} has passed its {clock} target.',
   },
   breachFact: { id: 'email.ticket.breachFact', defaultMessage: '{Clock} was due {due}' },
+  watcherReason: {
+    id: 'email.ticket.watcherReason',
+    defaultMessage: "You're receiving this because you're watching ticket {ticket}.",
+  },
+  watchedReplyHeading: {
+    id: 'email.ticket.watchedReplyHeading',
+    defaultMessage: "New reply on a ticket you're watching",
+  },
+  watchedResolvedSubject: {
+    id: 'email.ticket.watchedResolvedSubject',
+    defaultMessage: 'Ticket {ticket} was resolved',
+  },
+  watchedResolvedHeading: {
+    id: 'email.ticket.watchedResolvedHeading',
+    defaultMessage: "A ticket you're watching was resolved",
+  },
+  watchedResolvedIntro: {
+    id: 'email.ticket.watchedResolvedIntro',
+    defaultMessage: '{ticket} "{title}" was marked resolved.',
+  },
+  watchedClosedSubject: {
+    id: 'email.ticket.watchedClosedSubject',
+    defaultMessage: 'Ticket {ticket} was closed',
+  },
+  watchedClosedHeading: {
+    id: 'email.ticket.watchedClosedHeading',
+    defaultMessage: "A ticket you're watching was closed",
+  },
+  watchedClosedIntro: {
+    id: 'email.ticket.watchedClosedIntro',
+    defaultMessage: '{ticket} "{title}" was closed.',
+  },
 })
 
 /**
@@ -2069,6 +2111,36 @@ function ticketEventCopy(p: SendTicketEventEmailParams): TicketEmailCopy {
   const viewTicket = t(M.viewTicket)
   const clock = p.clockLabel ?? t(M.clockResponse)
   const sla = { ...words, clock, Clock: capitalize(clock) }
+  // A reply or a close also goes to the teammates who watch the ticket. They
+  // did not open it, so they get their own words and the inbox.
+  // A purpose this version does not know (a job queued by a newer one) keeps the
+  // customer words it always had.
+  if (isEmailPurposeId(p.purpose) && getEmailPurpose(p.purpose).audience === 'team') {
+    const watcher = { ctaLabel: t(M.openInbox), reason: t(M.watcherReason, words) }
+    if (p.kind === 'reply') {
+      return {
+        subject: t(M.replySubject, words),
+        heading: t(M.watchedReplyHeading),
+        intro: t(M.replyIntro, { ...words, name: p.authorName ?? t(M.theTeam) }),
+        ...watcher,
+      }
+    }
+    if (p.kind === 'status_resolved') {
+      return p.closedGeneric
+        ? {
+            subject: t(M.watchedClosedSubject, words),
+            heading: t(M.watchedClosedHeading),
+            intro: t(M.watchedClosedIntro, words),
+            ...watcher,
+          }
+        : {
+            subject: t(M.watchedResolvedSubject, words),
+            heading: t(M.watchedResolvedHeading),
+            intro: t(M.watchedResolvedIntro, words),
+            ...watcher,
+          }
+    }
+  }
   switch (p.kind) {
     case 'created':
       return {
@@ -2190,7 +2262,12 @@ export async function sendTicketEventEmail(
       intro: copy.intro,
       messageBody: params.messageBody,
       authorName: params.authorName,
-      statusChange: params.statusChange,
+      statusChange: params.statusChange && {
+        previousLabel: params.statusChange.previousLabel,
+        newLabel:
+          params.statusChange.newLabel ??
+          (params.i18n ?? ENGLISH_EMAIL).t(TICKET_MESSAGES.closedLabel),
+      },
       factLine: copy.factLine,
       note: copy.note,
       ctaUrl: params.ctaUrl,
@@ -2231,6 +2308,8 @@ export interface SendPostMentionEmailArgs {
   unsubscribeUrl?: string
   preferencesUrl?: string
   logoUrl?: string
+  /** The files of the post or comment, by their stable links (never a storage link). */
+  attachments?: readonly EmailFileLink[]
   /** Send from the workspace's address for this kind of email, once verified.
    *  Absent = the platform default (EMAIL_FROM). */
   from?: SendingIdentity
@@ -2251,6 +2330,7 @@ export async function sendPostMentionEmail(args: SendPostMentionEmailArgs): Prom
     unsubscribeUrl,
     preferencesUrl,
     logoUrl,
+    attachments,
     from,
     fromDisplayName,
     i18n = ENGLISH_EMAIL,
@@ -2272,6 +2352,7 @@ export async function sendPostMentionEmail(args: SendPostMentionEmailArgs): Prom
       unsubscribeUrl,
       preferencesUrl,
       logoUrl,
+      attachments,
     }),
     extraHeaders: listUnsubscribeHeaders(unsubscribeUrl),
     from,
@@ -2347,6 +2428,8 @@ export interface SendNoteMentionEmailArgs {
   preview: string
   /** Admin inbox deep link. */
   conversationUrl: string
+  /** The note is on a ticket's own thread. */
+  onTicket?: boolean
   workspaceName: string
   preferencesUrl?: string
   logoUrl?: string
@@ -2360,13 +2443,14 @@ export interface SendNoteMentionEmailArgs {
   i18n?: EmailLocale
 }
 
-/** Alert a teammate @-mentioned in an internal note on a conversation. */
+/** Alert a teammate @-mentioned in an internal note on a conversation or a ticket. */
 export async function sendNoteMentionEmail(args: SendNoteMentionEmailArgs): Promise<EmailResult> {
   const {
     to,
     authorName,
     preview,
     conversationUrl,
+    onTicket,
     workspaceName,
     preferencesUrl,
     logoUrl,
@@ -2386,6 +2470,7 @@ export async function sendNoteMentionEmail(args: SendNoteMentionEmailArgs): Prom
       authorName,
       preview,
       conversationUrl,
+      onTicket,
       workspaceName,
       preferencesUrl,
       logoUrl,
@@ -2760,6 +2845,7 @@ export { SignupNotAllowedEmail } from './templates/signup-not-allowed'
 export { StatusChangeEmail } from './templates/status-change'
 export { NewCommentEmail } from './templates/new-comment'
 export { PostMentionEmail } from './templates/post-mention'
+export { FileLinks, MAX_EMAIL_FILE_LINKS, type EmailFileLink } from './templates/file-links'
 export { ChangelogPublishedEmail } from './templates/changelog-published'
 export { PasswordResetEmail } from './templates/password-reset'
 export { RecoveryCodeUsedEmail } from './templates/recovery-code-used'

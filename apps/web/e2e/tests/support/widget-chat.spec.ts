@@ -6,6 +6,7 @@
 import { fromUuid, generateId, toUuid } from '@quackback/ids'
 import type { APIRequestContext, Page } from '@playwright/test'
 import { test, expect } from '../../support/fixtures'
+import { expectNoNewA11yViolations } from '../../support/a11y'
 import { pollFor, supportDb } from '../../support/db'
 import { fakeAi } from '../../support/fake-ai-client'
 import {
@@ -43,6 +44,8 @@ test.describe('widget chat: the core loop', () => {
     async ({ page, asPerson, marker }) => {
       // A fresh browser is a fresh anonymous visitor: the first send mints the session.
       const widget = await openWidget(page)
+      await expect(widgetTab(widget, 'Messages')).toBeVisible({ timeout: 15_000 })
+      await expectNoNewA11yViolations(page, 'widget-home', { framesOnly: true })
       await widgetTab(widget, 'Messages').click()
       await widget.getByRole('button', { name: /Ask a question/ }).click()
       await expect(composer(widget)).toBeVisible({ timeout: 15_000 })
@@ -490,7 +493,7 @@ test.describe('widget chat: the live thread', () => {
   )
 
   test(
-    'CUS-W-34 an empty Messages list offers to ask; the new thread greets, fronted by the assistant',
+    'CUS-W-34 an empty Messages list offers to ask; the new thread greets, fronted by the team while the AI agent is paused',
     { tag: '@core' },
     async ({ page, request }) => {
       const visitor = await mintVisitor()
@@ -511,12 +514,11 @@ test.describe('widget chat: the live thread', () => {
       await expect(widget.getByText('Hi! 👋 How can we help you today?')).toBeVisible({
         timeout: 15_000,
       })
-      // The assistant identity is on by default: it fronts the thread header
-      // and signs the greeting.
-      const assistant = mine.value?.assistant?.name
-      expect(assistant).toBeTruthy()
-      await expect(widget.getByText(assistant!, { exact: true }).first()).toBeVisible()
-      await expect(widget.getByText('The team can also help')).toBeVisible()
+      // The suite's workspace has the AI agent paused (enabled, not answering),
+      // so the team fronts the thread and signs the greeting: no AI identity.
+      expect(mine.value?.assistant).toBeNull()
+      await expect(widget.getByText(name, { exact: true }).first()).toBeVisible()
+      await expect(widget.getByText('The team can also help')).toHaveCount(0)
     }
   )
 
